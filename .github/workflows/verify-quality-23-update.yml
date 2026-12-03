@@ -86,6 +86,16 @@ jobs:
           def click(label=None, rid=None):
               tap(wait_for(label or rid, lambda: node(snapshot(), label=label, rid=rid)))
 
+          def profiles_toolbar():
+              tree = snapshot()
+              if node(tree, label="Оставлять Ultra запущенным") is not None:
+                  decline = node(tree, rid="android:id/button2")
+                  if decline is not None:
+                      tap(decline)
+                  return None
+              toolbar = node(tree, rid="/action_misc")
+              return toolbar if toolbar is not None else node(tree, label="Другие параметры")
+
           def profile_visible(name):
               return node(snapshot(), label=name) is not None
 
@@ -121,7 +131,7 @@ jobs:
           adb("install", "-g", "baseline.apk")
           version("135999")
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
-          wait_for("Profiles toolbar on baseline", lambda: node(snapshot(), rid="/action_misc"))
+          wait_for("Profiles toolbar on baseline", profiles_toolbar)
           for index, name in enumerate(fixtures):
               adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d",
                   f"'socks5://10.0.2.2:{10808 + index}#{name}'", "-n", main)
@@ -142,6 +152,7 @@ jobs:
           assert "Success" in output, output
           version("136999")
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
+          wait_for("Profiles toolbar after upgrade", profiles_toolbar)
           for name in fixtures:
               wait_for("Visible profile after upgrade " + name, lambda: profile_visible(name))
           after = profile_rows()
