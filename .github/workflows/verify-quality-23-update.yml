@@ -1,0 +1,187 @@
+name: Verify Ultra quality.23 ARM64 Android upgrade
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  emulator-upgrade:
+    if: github.repository == 'Egor09390/Index' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: quality-23-verified-signed-arm64
+          path: signed
+          run-id: 47134041291
+          github-token: ${{ github.token }}
+      - name: Verify package inputs and prepare smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(cat signed/SOURCE_COMMIT)" = 75960f7bc28a01259222f1e152211fa6b03d550e
+          (cd signed && sha256sum --check --strict SHA256SUMS)
+          curl --fail --silent --show-error --location --max-time 90 \
+            https://github.com/Egor09390/Index/releases/download/v2.0.7-quality.22/Ultra-2.0.7-quality.22-arm64-v8a.apk -o baseline.apk
+          echo 'f70a8145d98f0d8496d596fe1c11f7e8d50a75a95565416cebd587a2dfec9b25  baseline.apk' | sha256sum --check --strict
+          sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null <<'RULE'
+          KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"
+          RULE
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          cat > "$RUNNER_TEMP/quality-23-upgrade.py" <<'PY'
+          import json
+          import os
+          import re
+          import sqlite3
+          import subprocess
+          import tempfile
+          import time
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          pkg = "com.nb4a.throne.quality.debug"
+          main = pkg + "/io.nekohasekai.sagernet.ui.MainActivity"
+          app_dir = "/data/user/0/" + pkg
+          fixtures = ["Q23-upgrade-fixture-A", "Q23-upgrade-fixture-B", "Q23-upgrade-fixture-C"]
+
+          def adb(*args, timeout=120):
+              return subprocess.check_output(["adb", *args], text=True, stderr=subprocess.STDOUT, timeout=timeout)
+
+          def snapshot():
+              adb("shell", "uiautomator", "dump", "/sdcard/q23-window.xml", timeout=15)
+              return ET.fromstring(adb("exec-out", "cat", "/sdcard/q23-window.xml", timeout=10))
+
+          def wait_for(description, condition, seconds=40):
+              deadline = time.monotonic() + seconds
+              last = None
+              while time.monotonic() < deadline:
+                  try:
+                      result = condition()
+                      if result is not None and result is not False:
+                          return result
+                  except (ET.ParseError, ValueError, subprocess.SubprocessError) as error:
+                      last = error
+                  time.sleep(1)
+              try:
+                  print("UI on failure:", [(n.get("text"), n.get("content-desc"), n.get("resource-id"))
+                        for n in snapshot().iter("node") if n.get("text") or n.get("content-desc")], flush=True)
+              except Exception:
+                  pass
+              raise AssertionError(f"{description}; last transient error: {last}")
+
+          def node(tree, *, label=None, rid=None):
+              return next((n for n in tree.iter("node") if
+                  (label is not None and label in (n.get("text"), n.get("content-desc"))) or
+                  (rid is not None and n.get("resource-id", "").endswith(rid))), None)
+
+          def tap(item):
+              a, b, c, d = map(int, re.findall(r"\d+", item.get("bounds")))
+              assert a < c and b < d
+              adb("shell", "input", "tap", str((a + c) // 2), str((b + d) // 2))
+
+          def click(label=None, rid=None):
+              tap(wait_for(label or rid, lambda: node(snapshot(), label=label, rid=rid)))
+
+          def profile_visible(name):
+              return node(snapshot(), label=name) is not None
+
+          def version(expected):
+              output = adb("shell", "dumpsys", "package", pkg)
+              assert re.search(r"\bversionCode=" + expected + r"\b", output), expected
+
+          def profile_rows():
+              folder = Path(tempfile.mkdtemp(prefix="q23-db-"))
+              db = folder / "profiles.db"
+              adb("pull", app_dir + "/databases/sager_net.db", str(db))
+              try:
+                  adb("pull", app_dir + "/databases/sager_net.db-wal", str(db) + "-wal")
+              except subprocess.CalledProcessError as error:
+                  assert "No such file" in error.output, error.output
+              with sqlite3.connect(db) as cx:
+                  return cx.execute("select id, gid, user_order, type, name, outbound_json "
+                                    "from profiles where name like 'Q23-upgrade-fixture-%' order by id").fetchall()
+
+          def queue():
+              try:
+                  return json.loads(adb("exec-out", "cat", app_dir + "/files/quality-23.json"))["queue"]
+              except (subprocess.SubprocessError, ValueError, KeyError):
+                  return {}
+
+          abi = adb("shell", "getprop", "ro.product.cpu.abilist").strip()
+          assert "arm64-v8a" in abi, f"ARM64 unavailable: {abi}"
+          print(f"Emulator ABIs: {abi}", flush=True)
+          adb("root")
+          adb("wait-for-device")
+          assert adb("shell", "id", "-u").strip() == "0", "adb root is required for local test-data verification"
+          adb("shell", "input", "keyevent", "82")
+          adb("install", "-g", "baseline.apk")
+          version("135999")
+          adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
+          wait_for("Profiles toolbar on baseline", lambda: node(snapshot(), rid="/action_misc"))
+          for index, name in enumerate(fixtures):
+              adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d",
+                  f"'socks5://10.0.2.2:{10808 + index}#{name}'", "-n", main)
+              def confirmation():
+                  tree = snapshot()
+                  if not any(name in n.get("text", "") for n in tree.iter("node")):
+                      return None
+                  return node(tree, rid="android:id/button1")
+              tap(wait_for("Import confirmation for " + name, confirmation))
+              wait_for("Visible profile after import " + name, lambda: profile_visible(name))
+
+          adb("shell", "am", "force-stop", pkg)
+          before = profile_rows()
+          assert [x[4] for x in before] == fixtures and all(x[3] == "socks" and x[5] for x in before), before
+          print(f"Imported and validated {len(before)} fixture profiles on quality.22", flush=True)
+
+          output = adb("install", "-r", "signed/Ultra-2.0.7-quality.23-arm64-v8a.apk")
+          assert "Success" in output, output
+          version("136999")
+          adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
+          for name in fixtures:
+              wait_for("Visible profile after upgrade " + name, lambda: profile_visible(name))
+          after = profile_rows()
+          assert after == before, (before, after)
+          print("adb install -r retained all fixture IDs, group, order, names and outbound JSON", flush=True)
+
+          click(rid="/action_misc")
+          click("Тест")
+          click("Качество соединения")
+          click("Проверить все 3")
+          click("Запустить", rid="android:id/button1")
+          ids = {row[0] for row in before}
+          def queue_started():
+              item = queue()
+              return item if {row["id"] for row in item.get("items", [])} == ids else None
+          started = wait_for("Quality run persisted all three profiles", queue_started, seconds=70)
+          assert started["deep"] is False
+
+          def finished():
+              item = queue()
+              return item if item.get("status") == "завершено" else None
+          completed = wait_for("Quick sweep finished on the emulator", finished, seconds=175)
+          statuses = [row["status"] for row in completed["items"]]
+          assert statuses == ["завершено"] * 3, statuses
+          print(f"Quality 23 quick sweep completed 3/3 fixture profiles, {completed['used']} application bytes", flush=True)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as out:
+                  out.write("API 35 emulator with ARM64 translation. Verified in-place update from versionCode 135999 to ")
+                  out.write("136999. Three test SOCKS profiles retained exact stored data. A quick quality sweep ")
+                  out.write("completed 3/3 profiles. This run uses fixture addresses and does not measure real proxies.\n")
+          PY
+      - name: Exercise the ARM64 upgrade and profile queue
+        uses: reactivecircus/android-emulator-runner@4c44018e59b437e86cdfc41da381398f93ed8808
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          emulator-boot-timeout: 480
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          disable-animations: true
+          script: python3 "$RUNNER_TEMP/quality-23-upgrade.py"
