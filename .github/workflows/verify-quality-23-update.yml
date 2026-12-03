@@ -71,6 +71,16 @@ jobs:
                         for n in snapshot().iter("node") if n.get("text") or n.get("content-desc")], flush=True)
               except Exception:
                   pass
+              try:
+                  app_package = adb("shell", "dumpsys", "package", pkg, timeout=10)
+                  uid = re.search(r"\buserId=(\d+)", app_package)
+                  if uid:
+                      print("Application logcat:", adb("logcat", "-d", "--uid=" + uid.group(1),
+                            "-t", "500", timeout=18), flush=True)
+                  print("Crash logcat:", adb("logcat", "-d", "-b", "crash", "-t", "150", timeout=10), flush=True)
+                  print("Background process:", adb("shell", "pidof", pkg + ":bg", timeout=10), flush=True)
+              except subprocess.SubprocessError as error:
+                  print("Diagnostics:", str(error), flush=True)
               raise AssertionError(f"{description}; last transient error: {last}")
 
           def node(tree, *, label=None, rid=None):
@@ -202,7 +212,7 @@ jobs:
           def queue_started():
               item = queue()
               return item if {row["id"] for row in item.get("items", [])} == ids else None
-          started = wait_for("Quality run persisted all three profiles", queue_started, seconds=70)
+          started = wait_for("Quality run persisted all three profiles", queue_started, seconds=40)
           assert started["deep"] is False
 
           def finished():
