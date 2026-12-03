@@ -88,6 +88,13 @@ jobs:
 
           def profiles_toolbar():
               tree = snapshot()
+              if node(tree, label="Pixel Launcher isn't responding") is not None:
+                  close = node(tree, rid="android:id/aerr_close")
+                  if close is not None:
+                      tap(close)
+                  adb("shell", "am", "force-stop", "com.google.android.apps.nexuslauncher")
+                  adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
+                  return None
               if node(tree, label="Оставлять Ultra запущенным") is not None:
                   decline = node(tree, rid="android:id/button2")
                   if decline is not None:
@@ -155,10 +162,13 @@ jobs:
           adb("wait-for-device")
           assert adb("shell", "id", "-u").strip() == "0", "adb root is required for local test-data verification"
           adb("shell", "input", "keyevent", "82")
+          adb("shell", "wm", "size", "540x1170")
+          adb("shell", "wm", "density", "230")
+          adb("shell", "am", "force-stop", "com.google.android.apps.nexuslauncher")
           adb("install", "-g", "baseline.apk")
           version("135999")
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
-          wait_for("Profiles toolbar on baseline", profiles_toolbar)
+          wait_for("Profiles toolbar on baseline", profiles_toolbar, seconds=75)
           adb("shell", "am", "force-stop", pkg)
           db_device = next((p for p in (app_dir + "/databases/sager_net.db",
                 "/data/user_de/0/" + pkg + "/databases/sager_net.db")
@@ -166,7 +176,7 @@ jobs:
           assert db_device, "Baseline profile database was not created"
           seed_profiles()
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
-          wait_for("Profiles toolbar after seeding the baseline", profiles_toolbar)
+          wait_for("Profiles toolbar after seeding the baseline", profiles_toolbar, seconds=75)
           wait_for("All three fixture rows are visible on baseline", visible_fixtures)
           adb("shell", "am", "force-stop", pkg)
           before = profile_rows()
@@ -177,7 +187,7 @@ jobs:
           assert "Success" in output, output
           version("136999")
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
-          wait_for("Profiles toolbar after upgrade", profiles_toolbar)
+          wait_for("Profiles toolbar after upgrade", profiles_toolbar, seconds=75)
           wait_for("All three fixture rows are visible after upgrade", visible_fixtures)
           after = profile_rows()
           assert after == before, (before, after)
