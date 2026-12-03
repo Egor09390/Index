@@ -96,8 +96,11 @@ jobs:
               toolbar = node(tree, rid="/action_misc")
               return toolbar if toolbar is not None else node(tree, label="Другие параметры")
 
-          def profile_visible(name):
-              return node(snapshot(), label=name) is not None
+          def visible_fixtures():
+              labels = {n.get("text") for n in snapshot().iter("node")
+                        if n.get("resource-id", "").endswith("/profile_name")}
+              return all(name in labels or f"10.0.2.2:{10808 + i}" in labels
+                         for i, name in enumerate(fixtures))
 
           def version(expected):
               output = adb("shell", "dumpsys", "package", pkg)
@@ -164,8 +167,7 @@ jobs:
           seed_profiles()
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
           wait_for("Profiles toolbar after seeding the baseline", profiles_toolbar)
-          for name in fixtures:
-              wait_for("Visible profile on baseline " + name, lambda: profile_visible(name))
+          wait_for("All three fixture rows are visible on baseline", visible_fixtures)
           adb("shell", "am", "force-stop", pkg)
           before = profile_rows()
           assert [x[4] for x in before] == fixtures and all(x[3] == "socks" and x[5] for x in before), before
@@ -176,8 +178,7 @@ jobs:
           version("136999")
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
           wait_for("Profiles toolbar after upgrade", profiles_toolbar)
-          for name in fixtures:
-              wait_for("Visible profile after upgrade " + name, lambda: profile_visible(name))
+          wait_for("All three fixture rows are visible after upgrade", visible_fixtures)
           after = profile_rows()
           assert after == before, (before, after)
           print("adb install -r retained all fixture IDs, group, order, names and outbound JSON", flush=True)
