@@ -103,17 +103,41 @@ jobs:
               output = adb("shell", "dumpsys", "package", pkg)
               assert re.search(r"\bversionCode=" + expected + r"\b", output), expected
 
-          def profile_rows():
+          def database_copy():
               folder = Path(tempfile.mkdtemp(prefix="q23-db-"))
               db = folder / "profiles.db"
-              adb("pull", app_dir + "/databases/sager_net.db", str(db))
+              adb("pull", db_device, str(db))
               try:
-                  adb("pull", app_dir + "/databases/sager_net.db-wal", str(db) + "-wal")
+                  adb("pull", db_device + "-wal", str(db) + "-wal")
               except subprocess.CalledProcessError as error:
                   assert "No such file" in error.output, error.output
-              with sqlite3.connect(db) as cx:
+              return db
+
+          def profile_rows():
+              with sqlite3.connect(database_copy()) as cx:
                   return cx.execute("select id, gid, user_order, type, name, outbound_json "
                                     "from profiles where name like 'Q23-upgrade-fixture-%' order by id").fetchall()
+
+          def seed_profiles():
+              db = database_copy()
+              with sqlite3.connect(db) as cx:
+                  cx.execute("PRAGMA foreign_keys = ON")
+                  row = cx.execute("select id from groups order by display_order, id limit 1").fetchone()
+                  assert row, "The installed baseline did not initialize its default group"
+                  gid = row[0]
+                  for i, name in enumerate(fixtures):
+                      outbound = json.dumps({"name": name, "type": "socks", "server": "10.0.2.2",
+                                             "server_port": 10808 + i, "version": 5},
+                                            sort_keys=True, separators=(",", ":"))
+                      cx.execute("insert into profiles(type,name,gid,user_order,outbound_json) values(?,?,?,?,?)",
+                                 ("socks", name, gid, i, outbound))
+                  cx.commit()
+                  assert cx.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                  cx.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                  cx.execute("PRAGMA journal_mode=DELETE").fetchall()
+              staged = "/data/local/tmp/q23-seed.db"
+              adb("push", str(db), staged)
+              adb("shell", f"cat {staged} > {db_device} && rm -f {db_device}-wal {db_device}-shm {staged}")
 
           def queue():
               try:
@@ -132,21 +156,20 @@ jobs:
           version("135999")
           adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
           wait_for("Profiles toolbar on baseline", profiles_toolbar)
-          for index, name in enumerate(fixtures):
-              adb("shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d",
-                  f"'socks5://10.0.2.2:{10808 + index}#{name}'", "-n", main)
-              def confirmation():
-                  tree = snapshot()
-                  if not any(name in n.get("text", "") for n in tree.iter("node")):
-                      return None
-                  return node(tree, rid="android:id/button1")
-              tap(wait_for("Import confirmation for " + name, confirmation))
-              wait_for("Visible profile after import " + name, lambda: profile_visible(name))
-
+          adb("shell", "am", "force-stop", pkg)
+          db_device = next((p for p in (app_dir + "/databases/sager_net.db",
+                "/data/user_de/0/" + pkg + "/databases/sager_net.db")
+                if subprocess.run(["adb", "shell", "test", "-f", p]).returncode == 0), None)
+          assert db_device, "Baseline profile database was not created"
+          seed_profiles()
+          adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN", "-n", main)
+          wait_for("Profiles toolbar after seeding the baseline", profiles_toolbar)
+          for name in fixtures:
+              wait_for("Visible profile on baseline " + name, lambda: profile_visible(name))
           adb("shell", "am", "force-stop", pkg)
           before = profile_rows()
           assert [x[4] for x in before] == fixtures and all(x[3] == "socks" and x[5] for x in before), before
-          print(f"Imported and validated {len(before)} fixture profiles on quality.22", flush=True)
+          print(f"Seeded and validated {len(before)} fixture profiles on quality.22", flush=True)
 
           output = adb("install", "-r", "signed/Ultra-2.0.7-quality.23-arm64-v8a.apk")
           assert "Success" in output, output
