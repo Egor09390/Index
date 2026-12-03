@@ -1,0 +1,147 @@
+name: Sign verified Ultra quality.23 ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact Ultra-Quality source commit
+        required: true
+      run_id:
+        description: Successful Quality 23 Android checks run
+        required: true
+      artifact_id:
+        description: Unsigned artifact from that run
+        required: true
+      apk_sha256:
+        description: Independently verified SHA-256 of the unsigned APK
+        required: true
+      artifact_url:
+        description: HTTPS download link for the original, byte-identical Actions ZIP
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  APK_NAME: Ultra-2.0.7-quality.23-arm64-v8a.apk
+  SHA_CERT: 16ae8140f4e64e5cd4819a0c06365a55e938e2f1a396ea7fab71efed2cd8e6dd
+  AAPT_PACKAGE: "name='com.nb4a.throne.quality.debug' versionCode='136999' versionName='2.0.7-quality.23'"
+
+jobs:
+  verify:
+    if: github.repository == 'Egor09390/Index' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify provenance and extract the unsigned APK
+        env:
+          COMMIT: ${{ inputs.commit }}
+          RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          ARTIFACT_URL: ${{ inputs.artifact_url }}
+          APK_SHA256: ${{ inputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ && "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          export ARTIFACT_URL
+          python3 - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+          url = urlsplit(os.environ["ARTIFACT_URL"])
+          host = (url.hostname or "").lower()
+          allowed = host.endswith((".blob.core.windows.net", ".amazonaws.com", ".r2.cloudflarestorage.com"))
+          assert url.scheme == "https" and allowed and not url.username and not url.password and not url.fragment
+          PY
+          cd "$RUNNER_TEMP"
+          api=https://api.github.com/repos/Egor09390/Ultra-Quality
+          curl --fail --silent --show-error "$api/actions/runs/$RUN_ID" > run.json
+          jq -e --arg sha "$COMMIT" --arg id "$RUN_ID" '
+            (.id | tostring) == $id and .conclusion == "success" and .head_sha == $sha and
+            .head_branch == "quality-23" and .path == ".github/workflows/quality-23-ci.yml" and
+            .head_repository.full_name == "Egor09390/Ultra-Quality"
+          ' run.json > /dev/null
+          curl --fail --silent --show-error "$api/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          jq -e --arg run "$RUN_ID" --arg sha "$COMMIT" '
+            .name == "quality-23-arm64-unsigned" and .expired == false and
+            (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha and
+            (.digest | test("^sha256:[0-9a-f]{64}$"))
+          ' artifact.json > /dev/null
+          archive_sha=$(jq -r '.digest[7:]' artifact.json)
+          curl --fail --silent --show-error --location --max-time 90 --max-filesize 70000000 \
+            --proto '=https' --proto-redir '=https' "$ARTIFACT_URL" -o input.zip
+          printf '%s  input.zip\n' "$archive_sha" | sha256sum --check --strict
+          test "$(unzip -p input.zip SOURCE_COMMIT)" = "$COMMIT"
+          test "$(unzip -p input.zip WORKFLOW_RUN)" = "$RUN_ID"
+          mkdir verified
+          unzip -p input.zip Ultra-2.0.7-quality.23-arm64-v8a-unsigned.apk > verified/input.apk
+          cd verified
+          printf '%s  input.apk\n' "$APK_SHA256" | sha256sum --check --strict
+          printf '%s\n' "$COMMIT" > SOURCE_COMMIT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: checked-unsigned-apk
+          path: ${{ runner.temp }}/verified/
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: checked-unsigned-apk
+          path: verified
+      - name: Install Android build-tools and check the baseline signer
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'build-tools;35.0.1'
+          tools="$ANDROID_HOME/build-tools/35.0.1"
+          curl --fail --silent --show-error --location --max-time 90 \
+            https://github.com/Egor09390/Index/releases/download/v2.0.7-quality.22/Ultra-2.0.7-quality.22-arm64-v8a.apk \
+            -o "$RUNNER_TEMP/base.apk"
+          printf '%s  %s\n' f70a8145d98f0d8496d596fe1c11f7e8d50a75a95565416cebd587a2dfec9b25 "$RUNNER_TEMP/base.apk" | sha256sum --check --strict
+          "$tools/apksigner" verify --verbose --print-certs "$RUNNER_TEMP/base.apk" > "$RUNNER_TEMP/baseline.cert"
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SHA_CERT" "$RUNNER_TEMP/baseline.cert"
+          "$tools/aapt2" dump badging verified/input.apk > "$RUNNER_TEMP/badging"
+          grep -F "$AAPT_PACKAGE" "$RUNNER_TEMP/badging"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/badging"
+      - name: Sign and verify the APK
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          APK_SHA256: ${{ inputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          : "${SIGNING_KEYSTORE_B64:?Missing SIGNING_KEYSTORE_B64}"
+          : "${SIGNING_STORE_PASSWORD:?Missing SIGNING_STORE_PASSWORD}"
+          : "${SIGNING_KEY_ALIAS:?Missing SIGNING_KEY_ALIAS}"
+          : "${SIGNING_KEY_PASSWORD:?Missing SIGNING_KEY_PASSWORD}"
+          printf '%s  verified/input.apk\n' "$APK_SHA256" | sha256sum --check --strict
+          umask 077
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$keystore"
+          unset SIGNING_KEYSTORE_B64
+          signer=$(keytool -exportcert -storetype PKCS12 -keystore "$keystore" \
+            -storepass:env SIGNING_STORE_PASSWORD -alias "$SIGNING_KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          test "$signer" = "$SHA_CERT"
+          mkdir signed
+          tools="$ANDROID_HOME/build-tools/35.0.1"
+          "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias "$SIGNING_KEY_ALIAS" \
+            --ks-pass env:SIGNING_STORE_PASSWORD --key-pass env:SIGNING_KEY_PASSWORD \
+            --out "signed/$APK_NAME" verified/input.apk
+          "$tools/apksigner" verify --verbose --print-certs "signed/$APK_NAME" > signed/certificate.txt
+          grep -Fx "Signer #1 certificate SHA-256 digest: $SHA_CERT" signed/certificate.txt
+          "$tools/zipalign" -c 4 "signed/$APK_NAME"
+          rm -f "signed/$APK_NAME.idsig"
+          cp verified/SOURCE_COMMIT signed/
+          (cd signed && sha256sum "$APK_NAME" > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: quality-23-verified-signed-arm64
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
