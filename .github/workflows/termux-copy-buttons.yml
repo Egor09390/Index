@@ -1,4 +1,4 @@
-name: Build Termux COPY + FULL ARM64 APK
+name: Build Termux COPY + FULL + MCP ARM64 APK
 on:
   push:
     branches: [termux-copy-buttons]
@@ -15,10 +15,12 @@ jobs:
         run: |
           git clone https://github.com/termux/termux-app.git termux-src
           git -C termux-src checkout 8629e632fcb95da272221be327db653fb24befe9
-      - name: Apply COPY patch
+      - name: Apply COPY + MCP patches
         run: |
           git -C termux-src apply --check ../termux-copy-buttons.patch
           git -C termux-src apply ../termux-copy-buttons.patch
+          git -C termux-src apply --check ../termux-mcp.patch
+          git -C termux-src apply ../termux-mcp.patch
       - name: JDK 17
         uses: actions/setup-java@v4
         with:
@@ -29,10 +31,20 @@ jobs:
         env:
           TERMUX_PACKAGE_VARIANT: apt-android-7
           TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS: '1'
-          TERMUX_APK_VERSION_TAG: copy-keys-${{ github.run_number }}
+          TERMUX_APK_VERSION_TAG: copy-keys-mcp-${{ github.run_number }}
         run: |
           chmod +x gradlew
-          ./gradlew :terminal-emulator:testDebugUnitTest --tests com.termux.terminal.HistoryTest :app:testDebugUnitTest --tests com.termux.app.terminal.io.FullTranscriptCopyQueueTest assembleDebug --no-daemon
+          GRADLE_ARGS=":terminal-emulator:testDebugUnitTest --tests com.termux.terminal.HistoryTest :app:testDebugUnitTest --tests com.termux.app.terminal.io.FullTranscriptCopyQueueTest assembleDebug --no-daemon"
+          for attempt in 1 2 3; do
+            echo "=== Gradle build attempt $attempt ==="
+            if [ "$attempt" -eq 1 ]; then
+              ./gradlew $GRADLE_ARGS && break
+            else
+              sleep 15
+              ./gradlew $GRADLE_ARGS --refresh-dependencies && break
+            fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+          done
           set -euo pipefail
           ls -lh app/build/outputs/apk/debug/*.apk
           test "$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | wc -l)" -eq 1
@@ -40,7 +52,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: termux-copy-full-arm64-v8a
+          name: termux-copy-full-mcp-arm64-v8a
           path: termux-src/app/build/outputs/apk/debug/*_arm64-v8a.apk
           if-no-files-found: error
       - name: Publish prerelease with APK
@@ -51,6 +63,6 @@ jobs:
           tag="termux-copy-buttons-${{ github.run_number }}"
           gh release create "$tag" termux-src/app/build/outputs/apk/debug/*_arm64-v8a.apk \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Termux COPY/FULL ARM64-v8a build ${{ github.run_number }}" \
-            --notes "Unofficial Android 7+ arm64-v8a debug APK. FULL saves long transcripts in Downloads as a complete .txt file and copies them in parts. COPY leaves the clipboard alone after empty output. Feedback appears in the Termux header. The toolbar uses three evenly spaced keys with Silkscreen Regular pixel labels slightly left of center. The white arrow opens a drawer with numbered sessions at the top, a bin on every row, and a centered New Session button at the bottom. Different APK signatures may prevent installing over an existing Termux." \
+            --title "Termux COPY/FULL + MCP ARM64-v8a build ${{ github.run_number }}" \
+            --notes "Unofficial Android 7+ arm64-v8a debug APK merging termux-copy-buttons-14 (Silkscreen pixel toolbar CTRL/COPY/FULL, full transcript downloads, white arrow drawer, numbered sessions with delete bin) with built-in Streamable HTTP MCP server + ngrok tunnel panel above New Session." \
             --prerelease
